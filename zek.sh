@@ -143,7 +143,7 @@ require_ipv4() { # <value> cidr|addr <label>
 		# makes the network/gateway/broadcast math wrong, and docker
 		# rejects it only later with an unrelated message.
 		local net_int mask
-		net_int=$(((10#${parts[0]} << 24) | (10#${parts[1]} << 16) | (\
+		net_int=$(((10#${parts[0]} << 24) | (10#${parts[1]} << 16) | (
 			10#${parts[2]} << 8) | 10#${parts[3]}))
 		mask=$(((0xFFFFFFFF << (32 - 10#${value##*/})) & 0xFFFFFFFF))
 		(((net_int & mask) == net_int)) \
