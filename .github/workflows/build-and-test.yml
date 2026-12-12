@@ -55,6 +55,9 @@
       },
       steps: [{
         uses: "actions/checkout@v7",
+        with: {
+          persist-credentials: false,
+        },
       }, {
         name: "Print versions",
         run: "\

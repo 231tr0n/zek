@@ -51,6 +51,9 @@
         run: "git config --global --add safe.directory '*'",
       }, {
         uses: "actions/checkout@v7",
+        with: {
+          persist-credentials: false,
+        },
       }, {
         name: "Print tool versions",
         run: "\

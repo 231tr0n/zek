@@ -46,6 +46,9 @@
       },
       steps: [{
         uses: "actions/checkout@v7",
+        with: {
+          persist-credentials: false,
+        },
       }, {
         name: "Resolve latest versions",
         id: "latest",
