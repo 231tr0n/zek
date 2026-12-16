@@ -1,6 +1,6 @@
 IMAGE              ?= zek
 # Pin the latest versions explicitly; bump these to move to a newer release.
-ALPINE_VERSION     ?= 3.25.0
+ALPINE_VERSION     ?= 3.25.1
 KUBERNETES_VERSION ?= v1.37.4
 
 # Version aliases: hold alpine at major, minor or full while tracking either
