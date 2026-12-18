@@ -25,14 +25,14 @@ The commit tag is `<alpine>-<k8s>-<commit>`: the version pair is pinned in the
 Makefile (`ALPINE_VERSION`, `KUBERNETES_VERSION`) and the last component is the
 short git commit SHA (suffixed `-dirty` when the working tree has uncommitted
 changes), so every machine building the same commit produces the same tag and
-no state needs to be shared. `:latest` is re-pointed at each new build so
-default usage keeps working. `make build-nocache` re-runs the image preload
-step. Neither version is hard-coded in the Dockerfile.
+no state needs to be shared. `:latest` is re-pointed at each new build so local
+commands using `ZEK_IMAGE=zek:latest` keep working. `make build-nocache`
+re-runs the image preload step. Neither version is hard-coded in the Dockerfile.
 
 Every build also gets `<alpine>-<k8s>-latest` for the pinned combo and five
 version aliases that hold alpine at major, minor or full while tracking either
-the kubernetes minor or full version. With the current pins these are `3-1.37`,
-`3-1.37.2`, `3.24-1.37`, `3.24-1.37.2` and `3.24.4-1.37`. The kubernetes `v`
+the kubernetes minor or full version. With the current pins these are `3-1.38`,
+`3-1.38.0`, `3.25-1.38`, `3.25-1.38.0` and `3.25.1-1.38`. The kubernetes `v`
 prefix is dropped in those aliases, and `-` separates the two versions because
 Docker tags cannot contain `/`.
 
@@ -80,9 +80,14 @@ updated by the build — check them when the bump fails or behaves oddly:
   `bin_dirs`/`unpack_config` tweaks in `start_containerd`. If a new release
   renames those knobs the cluster still comes up, but the workaround stops
   applying — verify your workload if you see the old symptoms again.
-- kubeadm/kubelet are glibc builds run through `gcompat` on Alpine; a
-  release needing newer glibc symbols fails loudly at startup in the node
-  logs (rebuild is the fix).
+- The kubelet config's `InPlacePodLevelResourcesVerticalScaling` gate is
+  version-aware in `ensure_kubelet_config`/`kubelet_allows_podlevel_gate_off`:
+  pre-v1.38 keeps it off, while v1.38 graduates the feature to GA and locks
+  the gate on, so the config must omit it (setting it false panics the
+  kubelet at startup).
+- Before v1.38 the kubelet is a glibc build run through `gcompat` on Alpine
+  (v1.38 ships static binaries); a release needing newer glibc symbols fails
+  loudly at startup in the node logs (rebuild is the fix).
 
 Smoke-test the bump end-to-end on a clean host with
 `ZEK_IMAGE=zek:latest ./zek.sh --cluster bump up --masters 2 --workers 1`: it
@@ -156,8 +161,9 @@ an LB:
 
 Every Kubernetes wait in zek.sh is bounded by `--timeout SECONDS` (default
 600, override with `ZEK_TIMEOUT`), so a broken cluster fails fast instead of
-hanging (container start/create and LB-recreate retries use small fixed budgets
-outside it):
+hanging (container start/create, LB-recreate and etcd-member-removal retries
+use small fixed budgets outside it, and each polling kubectl request carries
+its own 10s request timeout):
 
 ```sh
 ./zek.sh --timeout 120 up   # give up after 2 minutes
@@ -213,7 +219,7 @@ before the command
 | `ZEK_WORKERS`   | `--workers`   | Workers on `up` (default `1`; set it to request a count on an existing cluster)                              |
 | `ZEK_MASTERS`   | `--masters`   | Masters on `up` (default `1`; set it to request a count on an existing cluster)                              |
 | `ZEK_SUBNET`    | `--subnet`    | Explicit subnet instead of the first free `172.20.X.0/24`                                                    |
-| `ZEK_MASTER_IP` | `--master-ip` | First master's IP (default `<subnet>.2`)                                                                     |
+| `ZEK_MASTER_IP` | `--master-ip` | First master's IP at creation (default `<subnet>.2`; existing clusters keep their addresses)                 |
 | `ZEK_DNS`       | `--dns`       | Upstream DNS for the node containers                                                                         |
 | `ZEK_POD_CIDR`  | `--pod-cidr`  | Pod subnet passed to kubeadm (default `10.244.0.0/16`)                                                       |
 | `ZEK_MOUNTS`    | `--mounts`    | Extra host bind mounts for the node containers                                                               |
@@ -224,7 +230,9 @@ ZEK_MOUNTS="/srv/data:/mnt/data" ./zek.sh up # same, via environment
 ```
 
 `--mounts` takes a space-separated list of
-`host-path:container-path[:options]` bindings (`--mounts "/a:/x /b:/y:ro"`).
+`/host-path:/container-path[:options]` bindings (`--mounts "/a:/x /b:/y:ro"`);
+the host path must be absolute so Docker creates a bind mount rather than a
+named volume.
 Like `--image` and `--dns`, it only affects containers created afterwards —
 nodes added by a scaling `up`, `clean`, and a recreated LB. Existing
 containers are not recreated with these options.
@@ -327,7 +335,9 @@ affected node, or the whole cluster:
 ```
 
 `clean` refuses control-plane nodes (etcd lives on their layer). Use it
-after any CNI/mesh uninstall so the new stack starts from a clean netns.
+after any CNI/mesh uninstall so the new stack starts from a clean netns. It
+reads the join credentials before draining or removing the worker, so a failed
+`clean` (for example with the master stopped) leaves the worker intact.
 
 ## Persistence and recovery
 
@@ -380,7 +390,7 @@ and a reboot clears it anyway.
 ## Notes
 
 - **`--cgroupns=host` is mandatory.** With the private cgroup namespace the kubelet fails to move itself into the right cgroup (`cgroup.procs` write returns `ENOENT`).
-- The kubelet config file keeps `InPlacePodLevelResourcesVerticalScaling` off (`ensure_kubelet_config`), because that shared cgroup namespace also makes the kubelet's cgroup _reads_ non-isolated: with the gate on (its default) it publishes the shared cgroup's `cpu` as each pod's pod-level actuated resource — the same constant for every pod, not the pod's own value — and counts it in the node's admission accounting, where the total grows past the node's capacity and every new pod is rejected `OutOfcpu` on a node that reports itself nearly idle.
+- Before v1.38, the kubelet config file keeps `InPlacePodLevelResourcesVerticalScaling` off (`ensure_kubelet_config`), because that shared cgroup namespace also makes the kubelet's cgroup _reads_ non-isolated: with the gate on (its default) it publishes the shared cgroup's `cpu` as each pod's pod-level actuated resource — the same constant for every pod, not the pod's own value — and counts it in the node's admission accounting, where the total grows past the node's capacity and every new pod is rejected `OutOfcpu` on a node that reports itself nearly idle. v1.38 graduates the feature to GA and locks the gate on, so the key is omitted there (asking for false panics the kubelet at startup).
 - Node addresses are static (at creation the masters walk up from `--master-ip` and the workers follow the last master; nodes added by later scaling take the first free address; the load balancer, when the cluster has one, owns `<subnet>.10`), which is what keeps a node at the same address across a Docker daemon restart or a host reboot. `clean` recreates a worker on the address it already had.
 - **`--privileged`** is required for containerd's mounts and the CNI networking.
 - The nodes are prepared so CNI daemonsets "just work": `/etc/cni/net.d` and the CNI bin dir are pre-created world-writable (some installers run as non-root), `/`, `/sys`, `/run` are made shared mounts so eBPF setups can mount fs types into pods, and `bpffs` is pre-mounted at `/sys/fs/bpf`.

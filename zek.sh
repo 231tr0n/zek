@@ -55,20 +55,20 @@
 #   --cluster NAME          cluster to operate on (ZEK_CLUSTER, default zek)
 #   --timeout SECONDS       bound for Kubernetes waits (control plane up,
 #                           nodes registered, credentials published);
-#                           default 600 (ZEK_TIMEOUT; small container/LB
+#                           default 600 (ZEK_TIMEOUT; small container/LB/etcd
 #                           retry budgets are fixed)
 #   --image IMAGE           node image (ZEK_IMAGE, default: release-pinned
 #                           GHCR image; see DEFAULT_IMAGE)
 #   --subnet CIDR           cluster subnet (ZEK_SUBNET, default: first free
 #                           172.20.X.0/24)
 #   --master-ip IP          first master's IP (ZEK_MASTER_IP, default
-#                           <subnet>.2)
+#                           <subnet>.2; creation-time only)
 #   --dns IP                upstream DNS for the node containers (ZEK_DNS)
 #   --pod-cidr CIDR         pod subnet passed to kubeadm (ZEK_POD_CIDR,
 #                           default 10.244.0.0/16)
 #   --mounts SPEC           extra host bind mounts for the nodes: a
 #                           space-separated list of
-#                           host-path:container-path[:options] (ZEK_MOUNTS)
+#                           /host-path:/container-path[:options] (ZEK_MOUNTS)
 #   up-only flags: --workers N (ZEK_WORKERS), --masters M (ZEK_MASTERS).
 #
 # Env overrides: ZEK_LATEST and ZEK_LB (0/1; same as --latest/--lb) and the
@@ -143,7 +143,7 @@ require_ipv4() { # <value> cidr|addr <label>
 		# makes the network/gateway/broadcast math wrong, and docker
 		# rejects it only later with an unrelated message.
 		local net_int mask
-		net_int=$(((10#${parts[0]} << 24) | (10#${parts[1]} << 16) | (
+		net_int=$(((10#${parts[0]} << 24) | (10#${parts[1]} << 16) | (\
 			10#${parts[2]} << 8) | 10#${parts[3]}))
 		mask=$(((0xFFFFFFFF << (32 - 10#${value##*/})) & 0xFFFFFFFF))
 		(((net_int & mask) == net_int)) \
@@ -374,8 +374,8 @@ NODE_ARGS=(
 mount_entries=()
 [[ -n ${MOUNTS} ]] && read -r -a mount_entries <<< "${MOUNTS}"
 for mount_spec in "${mount_entries[@]}"; do
-	[[ ${mount_spec} =~ ^[^:]+:/[^:]+(:[^:]*)?$ ]] \
-		|| die "invalid mount '${mount_spec}' (expected host-path:container-path[:options]; check --mounts/ZEK_MOUNTS)"
+	[[ ${mount_spec} =~ ^/[^:]*:/[^:]+(:[^:]*)?$ ]] \
+		|| die "invalid mount '${mount_spec}' (expected absolute host-path:/container-path[:options]; check --mounts/ZEK_MOUNTS)"
 	NODE_ARGS+=(-v "${mount_spec}")
 done
 
@@ -423,6 +423,28 @@ ensure_net() {
 	fi
 }
 
+# True when existing IPv4 CIDR $1 overlaps candidate /24 $2. IPv6 and
+# malformed values are ignored (docker's IPAM can list IPv6 configs too).
+cidr_overlaps_24() { # existing-cidr candidate-cidr
+	local existing=$1 candidate=${2%/*}
+	[[ ${existing} != *:* && ${existing} =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]] \
+		|| return 1
+	local a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]}
+	local prefix=$((10#${BASH_REMATCH[5]}))
+	((10#${a} <= 255 && 10#${b} <= 255 && 10#${c} <= 255 && 10#${d} <= 255 && prefix >= 1 && prefix <= 32)) \
+		|| return 1
+	local existing_int=$(((10#${a} << 24) | (10#${b} << 16) | (10#${c} << 8) | 10#${d}))
+	IFS=. read -r a b c d <<< "${candidate}"
+	local candidate_int=$(((10#${a} << 24) | (10#${b} << 16) | (10#${c} << 8) | 10#${d}))
+	if ((prefix <= 24)); then
+		local existing_mask=$(((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF))
+		(((existing_int & existing_mask) == (candidate_int & existing_mask)))
+	else
+		local candidate_mask=$(((0xFFFFFFFF << 8) & 0xFFFFFFFF))
+		(((existing_int & candidate_mask) == (candidate_int & candidate_mask)))
+	fi
+}
+
 # First free 172.20.X.0/24 (or --subnet/ZEK_SUBNET when set) so parallel
 # clusters never share a subnet. The scan is not atomic: two concurrent
 # `up` calls can pick the same candidate, so when creating clusters in
@@ -435,24 +457,31 @@ pick_subnet() {
 	# Collect the occupied subnets word by word: the `for X in ${list}`
 	# splits are intentional word-splitting, while command arguments
 	# inside $(...) stay quoted (which also keeps GitHub's syntax
-	# highlighter from derailing).
-	local i net_id net_list subnet_list subnet candidate used_subnets=""
+	# highlighter from derailing). A network removed between `ls` and
+	# `inspect` is skipped instead of aborting the scan.
+	local i net_id net_list subnet_list subnet candidate used_subnets="" free
 	net_list="$(docker network ls -q)"
 	for net_id in ${net_list}; do
-		subnet_list="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "${net_id}")"
+		subnet_list="$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' \
+			"${net_id}" 2> /dev/null)" || continue
 		for subnet in ${subnet_list}; do
 			used_subnets="${used_subnets} ${subnet}"
 		done
 	done
 	for i in $(seq 0 254); do
 		candidate="172.20.${i}.0/24"
-		case " ${used_subnets} " in
-			*" ${candidate} "*) ;;
-			*)
-				echo "${candidate}"
-				return
-				;;
-		esac
+		free=1
+		for subnet in ${used_subnets}; do
+			# shellcheck disable=SC2310  # predicate; failure is the branch
+			if cidr_overlaps_24 "${subnet}" "${candidate}"; then
+				free=0
+				break
+			fi
+		done
+		if [[ ${free} -eq 1 ]]; then
+			echo "${candidate}"
+			return
+		fi
 	done
 	die "no free 172.20.X.0/24 subnet left for cluster ${CLUSTER} (pass --subnet/ZEK_SUBNET explicitly)"
 }
@@ -1492,6 +1521,10 @@ cmd_clean() {
 		done <<< "${container_list}"
 	fi
 
+	# Read the credentials before touching the worker: a dead/unreachable
+	# master must fail cleanly instead of leaving the worker deleted with
+	# no replacement.
+	read_join_credentials
 	# A node's netns lives on its container; a fresh container is the only
 	# guaranteed way to drop CNI residue (iptables chains, ipsets, bpf pins,
 	# interfaces) left behind by an in-place uninstall.
@@ -1499,7 +1532,6 @@ cmd_clean() {
 	drain_node "${name}"
 	docker rm -f "${name}" > /dev/null
 	delete_node "${name}"
-	read_join_credentials
 	run_node_retry "${name}" worker --ip "${worker_addr}" "${CRED_ARGS[@]}"
 	log "${name} recreated (${worker_addr}); it is rejoining the cluster"
 }

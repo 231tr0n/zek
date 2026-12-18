@@ -91,6 +91,17 @@ for tool in shfmt dockerfmt yamlfmt mbake; do
 	}
 done
 
+# yamlfmt must be the k8s implementation (sigs.k8s.io/yaml/yamlfmt): the
+# -o=kyaml profile is what ./lint.sh verifies against, and another yamlfmt
+# build on PATH would rewrite every YAML file in a different format.
+if ! yamlfmt_probe=$(printf 'a: 1\n' | yamlfmt -o=kyaml 2>&1) || [[ ${yamlfmt_probe} != *'{'* ]]; then
+	yamlfmt_bin=$(command -v yamlfmt)
+	printf '[format] yamlfmt is not sigs.k8s.io/yaml/yamlfmt (k8s tool with -o=kyaml):\n' >&2
+	printf '[format]   %s: %s\n' "${yamlfmt_bin}" "${yamlfmt_probe}" >&2
+	printf '[format]   install: go install sigs.k8s.io/yaml/yamlfmt@latest\n' >&2
+	exit 1
+fi
+
 # yamlfmt -w rewrites files through a temporary file, so inside `make
 # format`'s root-owned container every rewritten file would end up root
 # owned with 0600 mode (the other formatters truncate the existing file and
@@ -101,8 +112,10 @@ done
 format_yaml() { # files...
 	local yaml_file out
 	for yaml_file in "$@"; do
-		if ! out=$(yamlfmt -o=kyaml "${yaml_file}" 2>&1); then
-			printf '%s: not parseable as YAML:\n%s\n' "${yaml_file}" "${out}" >&2
+		# Keep stderr on the terminal: merging it into ${out} would write
+		# a warning into the YAML file and corrupt it.
+		if ! out=$(yamlfmt -o=kyaml "${yaml_file}"); then
+			printf '%s: not parseable as YAML (see yamlfmt error above)\n' "${yaml_file}" >&2
 			return 1
 		fi
 		printf '%s\n' "${out}" > "${yaml_file}"

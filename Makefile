@@ -1,11 +1,11 @@
 IMAGE              ?= zek
 # Pin the latest versions explicitly; bump these to move to a newer release.
 ALPINE_VERSION     ?= 3.25.1
-KUBERNETES_VERSION ?= v1.37.4
+KUBERNETES_VERSION ?= v1.38.0
 
 # Version aliases: hold alpine at major, minor or full while tracking either
-# the kubernetes minor or full version. For the current pins that is 3-1.37,
-# 3-1.37.2, 3.24-1.37, 3.24-1.37.2 and 3.24.4-1.37. The `v` prefix is dropped
+# the kubernetes minor or full version. For the current pins that is 3-1.38,
+# 3-1.38.0, 3.25-1.38, 3.25-1.38.0 and 3.25.1-1.38. The `v` prefix is dropped
 # from kubernetes versions and `-` joins the two because Docker tags cannot
 # contain `/`.
 version_major = $(word 1,$(subst ., ,$(1)))
@@ -23,11 +23,12 @@ VERSION_ALIAS_TAGS      := $(ALPINE_MAJOR)-$(KUBERNETES_MINOR) \
 
 DOCKER ?= docker
 
-# Per-build id comes from git: the short commit SHA, suffixed with "-dirty"
-# when the working tree has uncommitted changes. No stored state, so the id is
-# the same on every machine with the same commit. Override BUILD_ID to tag a
-# build differently. Builds of the same commit reuse the same tag.
-BUILD_ID   ?= $(shell git describe --always --dirty 2>/dev/null || echo unknown)
+# Per-build id comes from git: the short commit SHA (tags excluded, even when
+# HEAD is tagged), suffixed with "-dirty" when the working tree has uncommitted
+# changes. No stored state, so the id is the same on every machine with the
+# same commit. Override BUILD_ID to tag a build differently. Builds of the same
+# commit reuse the same tag.
+BUILD_ID   ?= $(shell git describe --always --dirty --exclude='*' 2>/dev/null || echo unknown)
 TAG        := $(ALPINE_VERSION)-$(KUBERNETES_VERSION)-$(BUILD_ID)
 # Stable name for the newest build of this alpine/k8s combination, so
 # scripts can pin the combo without tracking the git-based BUILD_ID.

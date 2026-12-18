@@ -17,11 +17,12 @@
 #                  CNI dirs, bpffs, cgroupns/cgroup-driver, resolv,
 #                  credentials), the preloaded kubeadm images are
 #                  actually in the containerd store shipped in the image,
-#                  the kubelet config keeps the pod-level in-place
-#                  vertical scaling gate off (the effective gate in the
-#                  running kubelet, no pod-level actuated resources, and
-#                  admission accounting that stays within the node's own
-#                  requests), and the image HEALTHCHECK reads the local
+#                  the kubelet config handles the pod-level in-place
+#                  vertical scaling gate per release (off before v1.38 so
+#                  the effective gate is off and no pod carries actuated
+#                  resources; omitted on v1.38+ where the gate is locked
+#                  on), admission accounting stays within the node's own
+#                  requests, and the image HEALTHCHECK reads the local
 #                  daemons: healthy at rest (while NotReady without a
 #                  CNI), unhealthy when containerd dies (docker keeps
 #                  the container running) and healthy again after the
@@ -106,7 +107,8 @@
 #   persistence-2  flannel + the same workload, then recovery from `zek
 #                  down`/`up` and a kubelet crash, plus a missing or wrong
 #                  failSwapOn or pod-level gate key (same nodes, workload
-#                  Ready after each cycle)
+#                  Ready after each cycle; on v1.38+ a forced-off gate key
+#                  is dropped instead)
 #   recovery-1     crash-recovery paths: a NO_HOST_MODULES node, an
 #                  interrupted worker join, lost master credentials (the
 #                  republish), and a kubectl wait for the config
@@ -716,12 +718,12 @@ master_readyz() { # cluster master-index
 		| grep -qx ok
 }
 
-# Is the kubelet process alive inside the node container? Command line,
-# not comm: gcompat runs the glibc kubelet through musl's loader, so comm
-# reads ld-musl-x86_64. and a comm match never finds it (matching that
-# loader name would instead hit every glibc binary: kubectl, kubeadm, ...).
+# Is the kubelet process alive inside the node container? Match the flags
+# it was started with, not comm or argv[0]: older glibc kubelets run through
+# gcompat's musl loader (comm ld-musl-x86_64, argv[0] a full path), while
+# v1.38 ships a static binary (comm/argv[0] "kubelet").
 kubelet_running() { # container
-	docker exec "$1" pgrep -f "/usr/local/bin/kubelet" > /dev/null 2>&1
+	docker exec "$1" pgrep -f "kubelet --config" > /dev/null 2>&1
 }
 
 # The kubelet config carries failSwapOn: false - the supervisor rewrites
@@ -731,19 +733,72 @@ kubelet_failswapon() { # container
 	docker exec "$1" grep -q '^failSwapOn:[[:space:]]*false' /var/lib/kubelet/config.yaml
 }
 
-# Same, for the pod-level in-place vertical scaling gate: with the gate on
-# the kubelet publishes a cgroup read it cannot isolate (the node shares the
-# host cgroup hierarchy) as every pod's pod-level actuated cpu, and counts it
-# into the node's admission accounting until new pods are rejected OutOfcpu.
+# Whether this node's kubelet still allows turning the pod-level in-place
+# vertical scaling gate off: pre-v1.38 it does, while v1.38 graduates the
+# feature to GA and locks the gate on (setting false in the config panics the
+# kubelet at startup). Fail loudly on an unreadable/unexpected version rather
+# than silently testing the wrong release branch.
+kubelet_allows_podlevel_gate_off() { # container
+	local version major minor
+	version=$(docker exec "$1" kubelet --version 2> /dev/null) \
+		|| fail "$1: cannot determine kubelet version"
+	[[ ${version} =~ Kubernetes[[:space:]]+v([0-9]+)\.([0-9]+) ]] \
+		|| fail "$1: unexpected kubelet version '${version}'"
+	major=${BASH_REMATCH[1]}
+	minor=${BASH_REMATCH[2]}
+	((10#${major} == 1 && 10#${minor} < 38))
+}
+
+# Same, for the pod-level in-place vertical scaling gate (pre-v1.38 only):
+# with the gate on the kubelet publishes a cgroup read it cannot isolate (the
+# node shares the host cgroup hierarchy) as every pod's pod-level actuated
+# cpu, and counts it into the node's admission accounting until new pods are
+# rejected OutOfcpu.
 kubelet_podlevel_gate_off() { # container
 	docker exec "$1" grep -q '^  InPlacePodLevelResourcesVerticalScaling:[[:space:]]*false' \
 		/var/lib/kubelet/config.yaml
 }
 
+# Force the pod-level gate into the existing featureGates block (creating the
+# block only when absent), mirroring how a stale kubeadm/entrypoint config
+# would carry it without adding a duplicate top-level key.
+kubelet_set_podlevel_gate() { # container true|false
+	local value=$2
+	[[ ${value} == true || ${value} == false ]] \
+		|| die "internal error: invalid pod-level gate value '${value}'"
+	docker exec "$1" sh -c '
+		f=/var/lib/kubelet/config.yaml
+		sed -i "s/^featureGates:[[:space:]]*\\({}\\|null\\)[[:space:]]*$/featureGates:/" "$f"
+		if ! grep -q "^featureGates:" "$f"; then
+			printf "\nfeatureGates:\n  InPlacePodLevelResourcesVerticalScaling: %s\n" "$1" >> "$f"
+		elif ! grep -q "^  InPlacePodLevelResourcesVerticalScaling:" "$f"; then
+			sed -i "/^featureGates:/s/$/\n  InPlacePodLevelResourcesVerticalScaling: $1/" "$f"
+		else
+			sed -i "s/^  InPlacePodLevelResourcesVerticalScaling:.*/  InPlacePodLevelResourcesVerticalScaling: $1/" "$f"
+		fi
+	' _ "${value}"
+}
+
+# On v1.38+ the gate cannot be disabled, and a config that still asks for
+# false must be cleaned up by the supervisor instead. Distinguish grep's
+# no-match status (1) from an unreadable/missing file (2): only 1 passes.
+kubelet_podlevel_gate_absent() { # container
+	docker exec "$1" sh -c '
+		grep -q "InPlacePodLevelResourcesVerticalScaling" /var/lib/kubelet/config.yaml
+		[ $? -eq 1 ]
+	'
+}
+
+kubelet_healthz_ok() { # container
+	docker exec "$1" curl -sf -m 2 http://127.0.0.1:10248/healthz 2> /dev/null \
+		| grep -qx ok
+}
+
 # The gate the *running* kubelet reports through its own /configz (over the
 # API proxy): the config file is only what the kubelet was handed, and this
 # is what it actually applied. Prints nothing when the gate is unset (the
-# feature gate's default), which is a failure for the gate we keep off.
+# feature gate's default), which is a failure on releases where we keep the
+# gate off.
 kubelet_gate() { # cluster node gate
 	# shellcheck disable=SC2310
 	zk "$1" kubectl get --raw "/api/v1/nodes/$2/proxy/configz" \
@@ -2011,7 +2066,7 @@ test_persistence_2() {
 	# shellcheck disable=SC2310
 	kubelet_running "${cluster}-worker-1" \
 		|| fail "${cluster}: kubelet not running before the crash"
-	docker exec "${cluster}-worker-1" pkill -f "/usr/local/bin/kubelet"
+	docker exec "${cluster}-worker-1" pkill -f "kubelet --config"
 	wait_for "${cluster}: kubelet running again" 60 kubelet_running "${cluster}-worker-1"
 	# The supervisor's own restart marker proves the crash-recovery loop
 	# ran - not just that a kubelet happens to be up again (entrypoint's
@@ -2027,7 +2082,7 @@ test_persistence_2() {
 	# a wrong value and appends the key when it is missing, right before
 	# every kubelet start.
 	docker exec "${cluster}-worker-1" sed -i '/^failSwapOn:/d' /var/lib/kubelet/config.yaml
-	docker exec "${cluster}-worker-1" pkill -f "/usr/local/bin/kubelet"
+	docker exec "${cluster}-worker-1" pkill -f "kubelet --config"
 	wait_for "${cluster}: kubelet running again after config edit" 60 kubelet_running "${cluster}-worker-1"
 	wait_for "${cluster}: failSwapOn restored" 60 kubelet_failswapon "${cluster}-worker-1"
 	wait_nodes_ready "${cluster}"
@@ -2035,38 +2090,53 @@ test_persistence_2() {
 
 	log "${cluster}: kubelet config with a wrong failSwapOn - the supervisor rewrites it"
 	docker exec "${cluster}-worker-1" sed -i 's/^failSwapOn:.*/failSwapOn: true/' /var/lib/kubelet/config.yaml
-	docker exec "${cluster}-worker-1" pkill -f "/usr/local/bin/kubelet"
+	docker exec "${cluster}-worker-1" pkill -f "kubelet --config"
 	wait_for "${cluster}: kubelet running again after wrong value" 60 kubelet_running "${cluster}-worker-1"
 	wait_for "${cluster}: failSwapOn rewritten" 60 kubelet_failswapon "${cluster}-worker-1"
 	wait_nodes_ready "${cluster}"
 	assert_persistent_state "${cluster}" "${start_uids}" "${start_web}" "failSwapOn rewrite"
 
-	# The same two paths for the pod-level vertical scaling gate, which
-	# ensure_kubelet_config writes into kubeadm's featureGates block
-	# instead of appending a second top-level key.
-	log "${cluster}: kubelet config without the pod-level gate - the supervisor re-adds it"
-	docker exec "${cluster}-worker-1" sed -i '/^  InPlacePodLevelResourcesVerticalScaling:/d' /var/lib/kubelet/config.yaml
-	docker exec "${cluster}-worker-1" pkill -f "/usr/local/bin/kubelet"
-	wait_for "${cluster}: kubelet running again after gate edit" 60 kubelet_running "${cluster}-worker-1"
-	wait_for "${cluster}: pod-level gate re-added" 60 kubelet_podlevel_gate_off "${cluster}-worker-1"
-	# The gate also has to be the one the running kubelet applied: a key the
-	# kubelet ignores (a duplicate block, a wrong indent) would satisfy the
-	# file check and leave the inflated accounting in place.
-	wait_for "${cluster}: re-added gate is the effective one" 60 \
-		kubelet_gate_is "${cluster}" "${cluster}-worker-1" InPlacePodLevelResourcesVerticalScaling false
-	wait_nodes_ready "${cluster}"
-	assert_persistent_state "${cluster}" "${start_uids}" "${start_web}" "pod-level gate re-add"
+	# shellcheck disable=SC2310  # the if handles the version check result
+	if kubelet_allows_podlevel_gate_off "${cluster}-worker-1"; then
+		# The same two paths for the pod-level vertical scaling gate, which
+		# ensure_kubelet_config writes into kubeadm's featureGates block
+		# instead of appending a second top-level key.
+		log "${cluster}: kubelet config without the pod-level gate - the supervisor re-adds it"
+		docker exec "${cluster}-worker-1" sed -i '/^  InPlacePodLevelResourcesVerticalScaling:/d' /var/lib/kubelet/config.yaml
+		docker exec "${cluster}-worker-1" pkill -f "kubelet --config"
+		wait_for "${cluster}: kubelet running again after gate edit" 60 kubelet_running "${cluster}-worker-1"
+		wait_for "${cluster}: pod-level gate re-added" 60 kubelet_podlevel_gate_off "${cluster}-worker-1"
+		# The gate also has to be the one the running kubelet applied: a key
+		# the kubelet ignores (a duplicate block, a wrong indent) would
+		# satisfy the file check and leave the inflated accounting in place.
+		wait_for "${cluster}: re-added gate is the effective one" 60 \
+			kubelet_gate_is "${cluster}" "${cluster}-worker-1" InPlacePodLevelResourcesVerticalScaling false
+		wait_nodes_ready "${cluster}"
+		assert_persistent_state "${cluster}" "${start_uids}" "${start_web}" "pod-level gate re-add"
 
-	log "${cluster}: kubelet config with the pod-level gate on - the supervisor rewrites it"
-	docker exec "${cluster}-worker-1" sed -i 's/^  InPlacePodLevelResourcesVerticalScaling:.*/  InPlacePodLevelResourcesVerticalScaling: true/' \
-		/var/lib/kubelet/config.yaml
-	docker exec "${cluster}-worker-1" pkill -f "/usr/local/bin/kubelet"
-	wait_for "${cluster}: kubelet running again after gate flip" 60 kubelet_running "${cluster}-worker-1"
-	wait_for "${cluster}: pod-level gate rewritten" 60 kubelet_podlevel_gate_off "${cluster}-worker-1"
-	wait_for "${cluster}: rewritten gate is the effective one" 60 \
-		kubelet_gate_is "${cluster}" "${cluster}-worker-1" InPlacePodLevelResourcesVerticalScaling false
-	wait_nodes_ready "${cluster}"
-	assert_persistent_state "${cluster}" "${start_uids}" "${start_web}" "pod-level gate rewrite"
+		log "${cluster}: kubelet config with the pod-level gate on - the supervisor rewrites it"
+		docker exec "${cluster}-worker-1" sed -i 's/^  InPlacePodLevelResourcesVerticalScaling:.*/  InPlacePodLevelResourcesVerticalScaling: true/' \
+			/var/lib/kubelet/config.yaml
+		docker exec "${cluster}-worker-1" pkill -f "kubelet --config"
+		wait_for "${cluster}: kubelet running again after gate flip" 60 kubelet_running "${cluster}-worker-1"
+		wait_for "${cluster}: pod-level gate rewritten" 60 kubelet_podlevel_gate_off "${cluster}-worker-1"
+		wait_for "${cluster}: rewritten gate is the effective one" 60 \
+			kubelet_gate_is "${cluster}" "${cluster}-worker-1" InPlacePodLevelResourcesVerticalScaling false
+		wait_nodes_ready "${cluster}"
+		assert_persistent_state "${cluster}" "${start_uids}" "${start_web}" "pod-level gate rewrite"
+	else
+		# v1.38+ locks the gate on; a config that still asks for false
+		# would panic the kubelet, so the supervisor must drop the key.
+		log "${cluster}: kubelet config with a forced pod-level gate - the supervisor removes it"
+		kubelet_set_podlevel_gate "${cluster}-worker-1" false
+		docker exec "${cluster}-worker-1" pkill -f "kubelet --config"
+		wait_for "${cluster}: kubelet running again after gate edit" 60 kubelet_running "${cluster}-worker-1"
+		wait_for "${cluster}: locked pod-level gate removed" 60 kubelet_podlevel_gate_absent "${cluster}-worker-1"
+		wait_for "${cluster}: kubelet healthy after locked pod-level gate removal" 60 \
+			kubelet_healthz_ok "${cluster}-worker-1"
+		wait_nodes_ready "${cluster}"
+		assert_persistent_state "${cluster}" "${start_uids}" "${start_web}" "pod-level gate removal"
+	fi
 }
 
 test_single_node() {
@@ -2131,19 +2201,28 @@ test_single_node() {
 	# kubelet start.
 	docker exec "${cluster}-master-1" sh -c '! ps -o args= | grep -q "[f]ail-swap-on"' \
 		|| fail "${cluster}: kubelet still carries a --fail-swap-on CLI flag"
-	# ensure_kubelet_config keeps the pod-level in-place vertical scaling
-	# gate off too: the node container shares the host cgroup hierarchy, so
-	# the kubelet's cgroup reads are not isolated to the pod it inspects -
-	# with the gate on it publishes the shared cgroup's cpu as every pod's
-	# pod-level actuated resource and counts it into the node's own
-	# admission accounting. Assert the gate the *running* kubelet applied
-	# (its /configz: the config file is only what it was handed) and both
-	# consequences of it being off: no pod carries a pod-level actuated
-	# cpu, and the accounting stays under the node's capacity.
-	assert_cmd "${cluster}: pod-level vertical scaling gate off in the running kubelet" "false" \
-		kubelet_gate "${cluster}" "${cluster}-master-1" InPlacePodLevelResourcesVerticalScaling
-	assert_cmd "${cluster}: no pod carries a pod-level actuated resource" "0" \
-		pods_with_podlevel_status "${cluster}"
+	# On releases before v1.38 ensure_kubelet_config keeps the pod-level
+	# in-place vertical scaling gate off: the node container shares the host
+	# cgroup hierarchy, so the kubelet's cgroup reads are not isolated to the
+	# pod it inspects - with the gate on it publishes the shared cgroup's cpu
+	# as every pod's pod-level actuated resource and counts it into the
+	# node's own admission accounting. Assert the gate the *running* kubelet
+	# applied (its /configz: the config file is only what it was handed) and
+	# that no pod carries a pod-level actuated cpu. On v1.38+ the gate is
+	# graduated to GA and locked on, so the config must instead not request
+	# false (which panics the kubelet at startup).
+	# shellcheck disable=SC2310  # the if handles the version check result
+	if kubelet_allows_podlevel_gate_off "${cluster}-master-1"; then
+		assert_cmd "${cluster}: pod-level vertical scaling gate off in the running kubelet" "false" \
+			kubelet_gate "${cluster}" "${cluster}-master-1" InPlacePodLevelResourcesVerticalScaling
+		assert_cmd "${cluster}: no pod carries a pod-level actuated resource" "0" \
+			pods_with_podlevel_status "${cluster}"
+	else
+		kubelet_podlevel_gate_absent "${cluster}-master-1" \
+			|| fail "${cluster}: kubelet config carries the locked pod-level gate"
+		wait_for "${cluster}: kubelet healthy under locked pod-level gate" 60 \
+			kubelet_healthz_ok "${cluster}-master-1"
+	fi
 	# A pod asking for more cpu than any node has is always rejected, and
 	# the kubelet's denial message carries the `used` it computed for the
 	# node. On a control plane running a handful of pods that value is tiny
@@ -2269,7 +2348,7 @@ EOF
 		"${cluster}-master-1" False
 	wait_for "${cluster}: still healthy while NotReady" 120 health_is "${cluster}-master-1" healthy
 	log "${cluster}: killing kubelet must leave the HEALTHCHECK healthy"
-	docker exec "${cluster}-master-1" pkill -f "/usr/local/bin/kubelet" \
+	docker exec "${cluster}-master-1" pkill -f "kubelet --config" \
 		|| fail "${cluster}: pkill kubelet failed"
 	wait_for "${cluster}: supervisor logged the restart" 60 log_has "${cluster}-master-1" \
 		"kubelet exited, restarting"
@@ -2281,11 +2360,11 @@ EOF
 	# the 3-strike probe window turns unhealthy, and CONT resumes it. This
 	# is the persistent branch of "health tracks daemons, not the cluster".
 	log "${cluster}: a stopped kubelet turns the HEALTHCHECK unhealthy"
-	docker exec "${cluster}-master-1" sh -c 'kill -STOP $(pgrep -f "[/]usr/local/bin/kubelet")'
+	docker exec "${cluster}-master-1" sh -c 'kill -STOP $(pgrep -f "[k]ubelet --config")'
 	wait_for "${cluster}: master unhealthy with kubelet stopped" 180 \
 		health_is "${cluster}-master-1" unhealthy
 	log "${cluster}: resuming the kubelet turns the HEALTHCHECK healthy"
-	docker exec "${cluster}-master-1" sh -c 'kill -CONT $(pgrep -f "[/]usr/local/bin/kubelet")'
+	docker exec "${cluster}-master-1" sh -c 'kill -CONT $(pgrep -f "[k]ubelet --config")'
 	wait_for "${cluster}: kubelet resumed" 60 kubelet_running "${cluster}-master-1"
 	wait_for "${cluster}: master healthy after the resume" 120 \
 		health_is "${cluster}-master-1" healthy
@@ -2488,6 +2567,8 @@ test_smoke_3() {
 	assert_die "${cluster}: short flags are gone" "usage:" ./zek.sh -c "${cluster}" status
 	assert_die "${cluster}: invalid mount" "invalid mount" \
 		./zek.sh --mounts bad status
+	assert_die "${cluster}: relative mount host path" "invalid mount" \
+		./zek.sh --mounts data:/mnt/data status
 	assert_die "${cluster}: invalid --subnet" "invalid subnet" \
 		./zek.sh --subnet garbage status
 	assert_die "${cluster}: invalid --master-ip" "invalid master IP" \
@@ -3082,7 +3163,7 @@ test_smoke_4() {
 	# pgrep from itself: a bare pattern also matches the querying shell and
 	# would stop it too.
 	log "${cluster}: up dies when a node never registers"
-	docker exec "${cluster}-worker-1" sh -c 'kill -STOP $(pgrep -f "[/]usr/local/bin/kubelet")'
+	docker exec "${cluster}-worker-1" sh -c 'kill -STOP $(pgrep -f "[k]ubelet --config")'
 	zk "${cluster}" kubectl delete node "${cluster}-worker-1" > /dev/null
 	wait_for "${cluster}: worker-1 unregistered" 60 node_count_is "${cluster}" 1
 	# shellcheck disable=SC2310
@@ -3097,7 +3178,7 @@ test_smoke_4() {
 	# TERM handlers, so TERM would stay pending and the supervisor would
 	# never restart it); the supervisor starts a fresh kubelet that
 	# registers anew.
-	docker exec "${cluster}-worker-1" sh -c 'pkill -9 -f "[/]usr/local/bin/kubelet"'
+	docker exec "${cluster}-worker-1" sh -c 'pkill -9 -f "[k]ubelet --config"'
 	wait_for "${cluster}: supervisor logged the kubelet restart" 60 log_has "${cluster}-worker-1" \
 		"kubelet exited, restarting"
 	wait_for "${cluster}: worker-1 re-registered" "${ZEK_E2E_TIMEOUT}" node_count_is "${cluster}" 2
@@ -3109,18 +3190,19 @@ test_smoke_5() {
 	local user_container first_node_line user_line fake_bin real_docker
 	local clean_probe="${cluster}--clean-probe"
 	up_cluster "${cluster}" 1 1
-	# clean on a stopped cluster: evict tolerates the dead control plane
-	# (drain/delete fail open), and the credential read - which needs a
-	# live master - dies on its bound instead of hanging. A throwaway
-	# cluster: the failed clean removes the worker before dying, so it
-	# must not run on this test's own cluster. env -u drops this job's
-	# pre-allocated ZEK_SUBNET (it names *this* cluster's subnet, which
-	# would overlap); the throwaway scans for its own free one instead.
+	# clean on a stopped cluster: the credential read - which needs a live
+	# master - dies on its bound instead of hanging, and must happen before
+	# the worker is drained/deleted so a failed clean leaves it intact.
+	# env -u drops this job's pre-allocated ZEK_SUBNET (it names *this*
+	# cluster's subnet, which would overlap); the throwaway scans for its
+	# own free one instead.
 	log "${cluster}: clean on a stopped cluster dies bounded"
 	env -u ZEK_SUBNET ./zek.sh --cluster "${clean_probe}" up --workers 1 --masters 1
 	env -u ZEK_SUBNET ./zek.sh --cluster "${clean_probe}" down > /dev/null
 	assert_die "${cluster}: clean needs live credentials" "join credentials not published" \
 		env -u ZEK_SUBNET ./zek.sh --cluster "${clean_probe}" --timeout 1 clean "${clean_probe}-worker-1"
+	docker inspect --type container "${clean_probe}-worker-1" > /dev/null 2>&1 \
+		|| fail "${cluster}: failed clean deleted the worker"
 	./zek.sh --cluster "${clean_probe}" destroy > /dev/null 2>&1 || true
 
 	# clean: evict + recreate the worker with a pristine netns; it rejoins
@@ -3145,7 +3227,7 @@ test_smoke_5() {
 		clean_image_args=(--image "${ZEK_IMAGE%:latest}:e2e-missing" --latest)
 	fi
 	out=$(./zek.sh --cluster "${cluster}" "${clean_image_args[@]}" --dns 1.1.1.1 \
-		--pod-cidr 10.245.0.0/16 --mounts "${WORK_DIR}:/e2e-mount" \
+		--pod-cidr 10.245.0.0/16 --mounts "${WORK_DIR}:/e2e-mount ${WORK_DIR}:/e2e-ro:ro" \
 		clean "${cluster}-worker-1" 2>&1) || fail "${cluster}: clean failed: ${out}"
 	assert_cmd "${cluster}: address of the recreated worker" "${worker_ip_before}" \
 		container_ip "${cluster}-worker-1"
@@ -3171,6 +3253,10 @@ test_smoke_5() {
 	assert_cmd "${cluster}: --mounts on the recreated worker" "ok" \
 		docker inspect \
 		-f '{{range .Mounts}}{{if eq .Destination "/e2e-mount"}}ok{{end}}{{end}}' \
+		"${cluster}-worker-1"
+	assert_cmd "${cluster}: multiple --mounts with ro option on the recreated worker" "ro" \
+		docker inspect \
+		-f '{{range .Mounts}}{{if eq .Destination "/e2e-ro"}}{{if not .RW}}ro{{end}}{{end}}{{end}}' \
 		"${cluster}-worker-1"
 	uids_after=$(node_uids "${cluster}")
 	[[ ${uids_before} != "${uids_after}" ]] || fail "${cluster}: node UIDs unchanged after clean"

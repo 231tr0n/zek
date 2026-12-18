@@ -4,10 +4,9 @@ FROM alpine:${ALPINE_VERSION}
 ARG KUBERNETES_VERSION
 ARG TARGETARCH
 
-# gcompat: the kubeadm/kubelet/kubectl binaries from dl.k8s.io are
-# glibc-linked; on alpine's musl they run through gcompat's loader (a
-# comm read of kubelet therefore shows ld-musl-x86_64, see
-# kubelet_running in e2e.sh).
+# gcompat: pre-v1.38 kubelet binaries from dl.k8s.io are glibc-linked and
+# run through gcompat's loader on Alpine's musl (v1.38+ ships static
+# binaries; the package stays so older pinned releases still build).
 # apk packages float on purpose (only the base ALPINE_VERSION and the k8s
 # binaries below are pinned); bump the base image to move them forward.
 # Heredoc form on purpose: BuildKit logs a multi-line RUN as one giant

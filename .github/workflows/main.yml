@@ -30,13 +30,13 @@
     },
     push: {
       # Publish only when the publish gate fired (Dockerfile, entrypoint.sh,
-      # Makefile or format.sh changed) and e2e was required; format.sh has
-      # no image content but joins the gate, image inputs are a subset of
-      # e2e inputs, and `needs: ci` ensures tests passed.
+      # Makefile or format.sh changed); format.sh has no image content but
+      # joins the gate, and image inputs are a subset of e2e inputs, so
+      # image=true implies e2e ran (and `needs: ci` ensures it passed).
       # Rebuilds the same commit, so the pushed image is what the tests
       # validated. Without an image change there is nothing new to publish.
       needs: "ci",
-      if: "needs.ci.outputs.image == 'true' && needs.ci.outputs.e2e == 'true'",
+      if: "needs.ci.outputs.image == 'true'",
       permissions: {
         contents: "read",
         packages: "write",

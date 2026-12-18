@@ -299,18 +299,40 @@ patch_kube_proxy() {
 
 # failSwapOn belongs in the kubelet config file: the --fail-swap-on CLI flag
 # is deprecated and will eventually disappear. The pod-level in-place
-# vertical scaling gate is turned off here for the same reason (the kubelet
-# only reads its feature gates from this file): zek hands every node
-# container the host's cgroup hierarchy (--cgroupns=host in zek.sh), so the
-# kubelet's cgroup reads are not isolated to the pod it is looking at. With
-# the gate on (its default) the kubelet publishes the pod
-# cgroup's bogus actuated `cpu` - a constant read from the shared cgroup, not
-# the pod's - in every pod's status and then counts it in the node's own
-# admission accounting, where it grows past the node's capacity until every
-# new pod is rejected OutOfcpu on a node that reports itself nearly idle.
-# kubeadm owns config.yaml, so enforce both keys here right before every
-# kubelet start - that covers init, resume and all join paths regardless of
-# what kubeadm's defaults write.
+# vertical scaling gate is also set in this file on releases that allow
+# disabling it: zek hands every node container the host's cgroup hierarchy
+# (--cgroupns=host in zek.sh), so the kubelet's cgroup reads are not isolated
+# to the pod it is looking at. With the gate on (its default before v1.38)
+# the kubelet publishes the pod cgroup's bogus actuated `cpu` - a constant
+# read from the shared cgroup, not the pod's - in every pod's status and then
+# counts it in the node's own admission accounting, where it grows past the
+# node's capacity until every new pod is rejected OutOfcpu on a node that
+# reports itself nearly idle.
+# kubeadm owns config.yaml, so enforce the kubelet settings here right before
+# every kubelet start - that covers init, resume and all join paths regardless
+# of what kubeadm's defaults write.
+#
+# v1.38 graduates the pod-level vertical scaling gate to GA and locks it on:
+# a kubelet config that still asks for false makes the binary panic while
+# loading the config ("feature is locked to true"), so only write the gate
+# on releases that still allow disabling it, and drop any stale copy on
+# v1.38+ before starting the kubelet.
+#
+# Returns 0 only for a parsed v1.x with x < 38. An unknown version must not
+# select the false branch: that key would panic a v1.38+ kubelet, whereas
+# omitting it is safe on older releases.
+kubelet_allows_podlevel_gate_off() {
+	local version major minor
+	version="$(kubelet --version 2> /dev/null)" || return 1
+	if [[ ${version} =~ Kubernetes[[:space:]]+v([0-9]+)\.([0-9]+) ]]; then
+		major=${BASH_REMATCH[1]}
+		minor=${BASH_REMATCH[2]}
+	else
+		return 1
+	fi
+	((10#${major} == 1 && 10#${minor} < 38))
+}
+
 ensure_kubelet_config() {
 	[[ -f ${KUBELET_CONFIG} ]] || return 0
 	sed -i 's/^failSwapOn:[[:space:]]*.*/failSwapOn: false/' "${KUBELET_CONFIG}"
@@ -321,13 +343,18 @@ ensure_kubelet_config() {
 	# populated map), and an indented key cannot follow an inline value, so
 	# that shape is first normalized to a bare block key. An explicit `true`
 	# from an older config is rewritten by the sed below.
-	sed -i 's/^featureGates:[[:space:]]*\({}\|null\)[[:space:]]*$/featureGates:/' "${KUBELET_CONFIG}"
-	if ! grep -q '^featureGates:' "${KUBELET_CONFIG}"; then
-		printf '\nfeatureGates:\n  InPlacePodLevelResourcesVerticalScaling: false\n' >> "${KUBELET_CONFIG}"
-	elif ! grep -q '^  InPlacePodLevelResourcesVerticalScaling:' "${KUBELET_CONFIG}"; then
-		sed -i '/^featureGates:/s/$/\n  InPlacePodLevelResourcesVerticalScaling: false/' "${KUBELET_CONFIG}"
+	# shellcheck disable=SC2310  # the if handles the version check result
+	if kubelet_allows_podlevel_gate_off; then
+		sed -i 's/^featureGates:[[:space:]]*\({}\|null\)[[:space:]]*$/featureGates:/' "${KUBELET_CONFIG}"
+		if ! grep -q '^featureGates:' "${KUBELET_CONFIG}"; then
+			printf '\nfeatureGates:\n  InPlacePodLevelResourcesVerticalScaling: false\n' >> "${KUBELET_CONFIG}"
+		elif ! grep -q '^  InPlacePodLevelResourcesVerticalScaling:' "${KUBELET_CONFIG}"; then
+			sed -i '/^featureGates:/s/$/\n  InPlacePodLevelResourcesVerticalScaling: false/' "${KUBELET_CONFIG}"
+		fi
+		sed -i 's/^\(  InPlacePodLevelResourcesVerticalScaling:\).*/\1 false/' "${KUBELET_CONFIG}"
+	else
+		sed -i '/^[[:space:]]*InPlacePodLevelResourcesVerticalScaling:/d' "${KUBELET_CONFIG}"
 	fi
-	sed -i 's/^\(  InPlacePodLevelResourcesVerticalScaling:\).*/\1 false/' "${KUBELET_CONFIG}"
 }
 
 # Keep kubelet alive and restart it when it exits. kubeadm writes its config
@@ -386,13 +413,14 @@ kubelet_supervisor() {
 			# lone `>` closer that carry no I-prefix - awk drops those
 			# with the header. fflush() keeps the sparse output
 			# in real time through the pipe; wait returns the awk pid.
-			# Kill a leftover kubelet by command line, not comm: gcompat
-			# runs the glibc kubelet through musl's loader, so comm is
-			# ld-musl-x86_64, and a comm match never finds it. This is
-			# best effort (pkill does not wait), so a truly stuck process
-			# could overlap the fresh start briefly; it dies with the
-			# container namespace.
-			pkill -f "/usr/local/bin/kubelet" > /dev/null 2>&1 || true
+			# Kill a leftover kubelet by the flags it was started with,
+			# not comm or argv[0]: older glibc kubelets run through
+			# gcompat's musl loader (comm ld-musl-x86_64, argv[0] a full
+			# path), while v1.38 ships a static binary (comm/argv[0]
+			# "kubelet"). This is best effort (pkill does not wait), so a
+			# truly stuck process could overlap the fresh start briefly;
+			# it dies with the container namespace.
+			pkill -f "kubelet --config" > /dev/null 2>&1 || true
 			# cgroupfs matches containerd's default (SystemdCgroup=false);
 			# switching this to systemd also requires flipping containerd's
 			# config, or every container fails to start. Last on the line so

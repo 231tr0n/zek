@@ -387,7 +387,7 @@ lint_heredocs_yaml() {
 # check in this file. Only *.sh files are scanned here: heredocs in
 # workflow run: blocks are covered by actionlint's embedded shell
 # checks instead, and a Dockerfile RUN heredoc is linted as shell by
-# lint_dockerfile_heredocs (its EOF body is covered here as well).
+# lint_dockerfile_heredocs instead of this scan.
 lint_heredoc_coverage() {
 	local src start quoted name markers rc=0
 	# shellcheck disable=SC2310
@@ -542,7 +542,7 @@ lint_haproxy_style() { # src... - whitespace rules for the assembled config
 # executes a heredoc as shell - and must be EOF-terminated like every other
 # linted heredoc (the coverage check above allows no other name).
 lint_dockerfile_heredocs() { # src...
-	local src start quoted name body markers opener rc=0
+	local src start quoted name body markers opener out rc=0
 	# In a variable: the << in a literal =~ RHS parses as a redirect.
 	local run_re='^[[:space:]]*RUN[[:space:]]+<<'
 	# shellcheck disable=SC2310
@@ -572,9 +572,10 @@ lint_dockerfile_heredocs() { # src...
 		if ! printf '%s\n' "${body}" | shellcheck --shell=sh -o all -x -; then
 			rc=1
 		fi
-		if ! printf '%s\n' "${body}" | shfmt -ln posix -s -d -i 0 -bn -ci -sr - > /dev/null; then
-			printf '%s:%s: RUN heredoc body is not canonical shfmt output (fix: shfmt -w -s -i 0 -bn -ci -sr in the body)\n' \
+		if ! out=$(printf '%s\n' "${body}" | shfmt -ln posix -s -d -i 0 -bn -ci -sr -); then
+			printf '%s:%s: RUN heredoc body is not canonical shfmt output (fix: shfmt -w -s -i 0 -bn -ci -sr in the body):\n' \
 				"${src}" "${start}" >&2
+			[[ -n ${out} ]] && printf '%s\n' "${out}" >&2
 			rc=1
 		fi
 	done <<< "${markers}"
